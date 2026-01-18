@@ -1,0 +1,470 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Waveform Analyzer</title>
+    <style>
+        * { box-sizing: border-box; }
+        body {
+            font-family: monospace;
+            background: #1a1a1a;
+            color: #0f0;
+            margin: 0;
+            padding: 20px;
+        }
+        h1 { margin: 0 0 10px 0; font-size: 18px; }
+        .controls {
+            margin-bottom: 10px;
+            display: flex;
+            gap: 10px;
+            flex-wrap: wrap;
+            align-items: center;
+        }
+        button {
+            background: #333;
+            color: #0f0;
+            border: 1px solid #0f0;
+            padding: 5px 15px;
+            cursor: pointer;
+            font-family: monospace;
+        }
+        button:hover { background: #444; }
+        #info {
+            background: #222;
+            padding: 10px;
+            margin-bottom: 10px;
+            border: 1px solid #333;
+        }
+        #canvasContainer {
+            position: relative;
+            border: 1px solid #0f0;
+            background: #000;
+            overflow: hidden;
+        }
+        canvas {
+            display: block;
+        }
+        #cursor {
+            display: none;
+            position: absolute;
+            top: 0;
+            width: 1px;
+            background: #ff0;
+            pointer-events: none;
+        }
+        #cursorInfo {
+            position: absolute;
+            top: 5px;
+            background: rgba(0,0,0,0.8);
+            padding: 5px;
+            font-size: 12px;
+            color: #ff0;
+            pointer-events: none;
+        }
+        #playhead {
+            display: none;
+            position: absolute;
+            top: 0;
+            width: 2px;
+            background: #f00;
+            pointer-events: none;
+        }
+        .file-input {
+            margin-bottom: 10px;
+        }
+    </style>
+</head>
+<body>
+    <h1>Waveform Analyzer</h1>
+
+    <div class="file-input">
+        <input type="file" id="fileInput" accept=".wav">
+        <span id="filename">No file loaded</span>
+    </div>
+
+    <div class="controls">
+        <button id="playView">&#9654; Play View</button>
+        <button id="stopPlay">&#9632; Stop</button>
+        <button id="zoomIn">Zoom In (+)</button>
+        <button id="zoomOut">Zoom Out (-)</button>
+        <button id="resetZoom">Reset Zoom</button>
+        <button id="panLeft">&larr; Pan Left</button>
+        <button id="panRight">Pan Right &rarr;</button>
+        <span>Zoom: <span id="zoomLevel">1x</span></span>
+    </div>
+
+    <div id="info">
+        Sample Rate: <span id="sampleRate">-</span> Hz |
+        Duration: <span id="duration">-</span>s |
+        Channels: <span id="channels">-</span> |
+        View: <span id="viewStart">0</span>ms - <span id="viewEnd">0</span>ms
+    </div>
+
+    <div id="canvasContainer">
+        <canvas id="waveform"></canvas>
+        <div id="cursor"></div>
+        <div id="cursorInfo"></div>
+        <div id="playhead"></div>
+    </div>
+
+    <script>
+        const canvas = document.getElementById('waveform');
+        const ctx = canvas.getContext('2d');
+        const container = document.getElementById('canvasContainer');
+        const cursor = document.getElementById('cursor');
+        const cursorInfo = document.getElementById('cursorInfo');
+        const playhead = document.getElementById('playhead');
+
+        let audioBuffer = null;
+        let zoom = 1;
+        let panOffset = 0; // in samples
+        let audioCtx = null;
+        let sourceNode = null;
+        let playbackStartTime = 0;
+        let playbackStartSample = 0;
+        let playbackEndSample = 0;
+        let animationId = null;
+
+        // Set canvas size
+        function resizeCanvas() {
+            canvas.width = Math.min(window.innerWidth - 40, 1200);
+            canvas.height = 400;
+            container.style.width = canvas.width + 'px';
+            cursor.style.height = canvas.height + 'px';
+            playhead.style.height = canvas.height + 'px';
+            if (audioBuffer) drawWaveform();
+        }
+
+        resizeCanvas();
+        window.addEventListener('resize', resizeCanvas);
+
+        // Load WAV file
+        document.getElementById('fileInput').addEventListener('change', async (e) => {
+            const file = e.target.files[0];
+            if (!file) return;
+
+            document.getElementById('filename').textContent = file.name;
+
+            const arrayBuffer = await file.arrayBuffer();
+            audioCtx = new AudioContext();
+            audioBuffer = await audioCtx.decodeAudioData(arrayBuffer);
+
+            document.getElementById('sampleRate').textContent = audioBuffer.sampleRate;
+            document.getElementById('duration').textContent = audioBuffer.duration.toFixed(3);
+            document.getElementById('channels').textContent = audioBuffer.numberOfChannels;
+
+            zoom = 1;
+            panOffset = 0;
+            updateZoomDisplay();
+            drawWaveform();
+        });
+
+        function drawWaveform() {
+            if (!audioBuffer) return;
+
+            const data = audioBuffer.getChannelData(0); // First channel
+            const totalSamples = data.length;
+            const samplesPerPixel = Math.max(1, Math.floor(totalSamples / (canvas.width * zoom)));
+            const visibleSamples = canvas.width * samplesPerPixel;
+
+            // Clamp pan offset
+            panOffset = Math.max(0, Math.min(panOffset, totalSamples - visibleSamples));
+
+            const startSample = Math.floor(panOffset);
+            const endSample = Math.min(startSample + visibleSamples, totalSamples);
+
+            // Update view info
+            const sampleRate = audioBuffer.sampleRate;
+            document.getElementById('viewStart').textContent = ((startSample / sampleRate) * 1000).toFixed(3);
+            document.getElementById('viewEnd').textContent = ((endSample / sampleRate) * 1000).toFixed(3);
+
+            // Clear and draw background
+            ctx.fillStyle = '#000';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+            // Draw grid
+            ctx.strokeStyle = '#333';
+            ctx.lineWidth = 1;
+
+            // Horizontal grid (amplitude)
+            for (let i = 0; i <= 10; i++) {
+                const y = (i / 10) * canvas.height;
+                ctx.beginPath();
+                ctx.moveTo(0, y);
+                ctx.lineTo(canvas.width, y);
+                ctx.stroke();
+            }
+
+            // Vertical grid (time)
+            const gridLines = 10;
+            for (let i = 0; i <= gridLines; i++) {
+                const x = (i / gridLines) * canvas.width;
+                ctx.beginPath();
+                ctx.moveTo(x, 0);
+                ctx.lineTo(x, canvas.height);
+                ctx.stroke();
+            }
+
+            // Draw center line
+            ctx.strokeStyle = '#555';
+            ctx.beginPath();
+            ctx.moveTo(0, canvas.height / 2);
+            ctx.lineTo(canvas.width, canvas.height / 2);
+            ctx.stroke();
+
+            // Draw waveform
+            ctx.strokeStyle = '#0f0';
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+
+            const centerY = canvas.height / 2;
+            const amplitude = canvas.height / 2 - 10;
+
+            for (let x = 0; x < canvas.width; x++) {
+                const sampleIndex = startSample + x * samplesPerPixel;
+
+                // Find min and max in this pixel's sample range
+                let min = 1, max = -1;
+                for (let j = 0; j < samplesPerPixel && sampleIndex + j < totalSamples; j++) {
+                    const value = data[sampleIndex + j];
+                    if (value < min) min = value;
+                    if (value > max) max = value;
+                }
+
+                const yMin = centerY - min * amplitude;
+                const yMax = centerY - max * amplitude;
+
+                if (x === 0) {
+                    ctx.moveTo(x, yMin);
+                }
+                ctx.lineTo(x, yMin);
+                ctx.lineTo(x, yMax);
+            }
+            ctx.stroke();
+
+            // Draw amplitude scale
+            ctx.fillStyle = '#0f0';
+            ctx.font = '10px monospace';
+            ctx.fillText('+1.0', 5, 15);
+            ctx.fillText(' 0.0', 5, centerY + 4);
+            ctx.fillText('-1.0', 5, canvas.height - 5);
+
+            // Draw time scale
+            for (let i = 0; i <= gridLines; i++) {
+                const x = (i / gridLines) * canvas.width;
+                const sampleIndex = startSample + (i / gridLines) * visibleSamples;
+                const timeMs = (sampleIndex / sampleRate) * 1000;
+                ctx.fillText(timeMs.toFixed(2) + 'ms', x + 2, canvas.height - 20);
+            }
+        }
+
+        function updateZoomDisplay() {
+            document.getElementById('zoomLevel').textContent = zoom.toFixed(1) + 'x';
+        }
+
+        // Zoom controls
+        document.getElementById('zoomIn').addEventListener('click', () => {
+            const centerSample = panOffset + (audioBuffer.length / zoom) / 2;
+            zoom = Math.min(zoom * 2, 1000);
+            panOffset = centerSample - (audioBuffer.length / zoom) / 2;
+            updateZoomDisplay();
+            drawWaveform();
+        });
+
+        document.getElementById('zoomOut').addEventListener('click', () => {
+            const centerSample = panOffset + (audioBuffer.length / zoom) / 2;
+            zoom = Math.max(zoom / 2, 1);
+            panOffset = centerSample - (audioBuffer.length / zoom) / 2;
+            updateZoomDisplay();
+            drawWaveform();
+        });
+
+        document.getElementById('resetZoom').addEventListener('click', () => {
+            zoom = 1;
+            panOffset = 0;
+            updateZoomDisplay();
+            drawWaveform();
+        });
+
+        document.getElementById('panLeft').addEventListener('click', () => {
+            const visibleSamples = audioBuffer.length / zoom;
+            panOffset = Math.max(0, panOffset - visibleSamples * 0.25);
+            drawWaveform();
+        });
+
+        document.getElementById('panRight').addEventListener('click', () => {
+            const visibleSamples = audioBuffer.length / zoom;
+            panOffset = panOffset + visibleSamples * 0.25;
+            drawWaveform();
+        });
+
+        // Mouse wheel zoom
+        canvas.addEventListener('wheel', (e) => {
+            e.preventDefault();
+            if (!audioBuffer) return;
+
+            const rect = canvas.getBoundingClientRect();
+            const mouseX = e.clientX - rect.left;
+            const mouseRatio = mouseX / canvas.width;
+
+            const visibleSamples = audioBuffer.length / zoom;
+            const mouseSample = panOffset + mouseRatio * visibleSamples;
+
+            if (e.deltaY < 0) {
+                zoom = Math.min(zoom * 1.2, 1000);
+            } else {
+                zoom = Math.max(zoom / 1.2, 1);
+            }
+
+            const newVisibleSamples = audioBuffer.length / zoom;
+            panOffset = mouseSample - mouseRatio * newVisibleSamples;
+
+            updateZoomDisplay();
+            drawWaveform();
+        });
+
+        // Cursor tracking
+        canvas.addEventListener('mousemove', (e) => {
+            if (!audioBuffer) return;
+
+            const rect = canvas.getBoundingClientRect();
+            const x = e.clientX - rect.left;
+            const y = e.clientY - rect.top;
+
+            cursor.style.display = 'block';
+            cursor.style.left = x + 'px';
+
+            const visibleSamples = audioBuffer.length / zoom;
+            const samplesPerPixel = visibleSamples / canvas.width;
+            const sampleIndex = Math.floor(panOffset + x * samplesPerPixel);
+            const timeMs = (sampleIndex / audioBuffer.sampleRate) * 1000;
+            const amplitude = 1 - (y / canvas.height) * 2;
+
+            const data = audioBuffer.getChannelData(0);
+            const actualAmplitude = sampleIndex < data.length ? data[sampleIndex] : 0;
+
+            cursorInfo.style.display = 'block';
+            cursorInfo.style.left = (x + 10) + 'px';
+            cursorInfo.innerHTML = `Time: ${timeMs.toFixed(4)}ms<br>Sample: ${sampleIndex}<br>Amplitude: ${actualAmplitude.toFixed(4)}`;
+        });
+
+        canvas.addEventListener('mouseleave', () => {
+            cursor.style.display = 'none';
+            cursorInfo.style.display = 'none';
+        });
+
+        // Keyboard controls
+        document.addEventListener('keydown', (e) => {
+            if (!audioBuffer) return;
+
+            if (e.key === '+' || e.key === '=') {
+                document.getElementById('zoomIn').click();
+            } else if (e.key === '-') {
+                document.getElementById('zoomOut').click();
+            } else if (e.key === 'ArrowLeft') {
+                document.getElementById('panLeft').click();
+            } else if (e.key === 'ArrowRight') {
+                document.getElementById('panRight').click();
+            } else if (e.key === '0') {
+                document.getElementById('resetZoom').click();
+            } else if (e.key === ' ') {
+                e.preventDefault();
+                document.getElementById('playView').click();
+            }
+        });
+
+        // Play visible portion
+        function getVisibleRange() {
+            const data = audioBuffer.getChannelData(0);
+            const totalSamples = data.length;
+            const samplesPerPixel = Math.max(1, Math.floor(totalSamples / (canvas.width * zoom)));
+            const visibleSamples = canvas.width * samplesPerPixel;
+            const startSample = Math.floor(Math.max(0, Math.min(panOffset, totalSamples - visibleSamples)));
+            const endSample = Math.min(startSample + visibleSamples, totalSamples);
+            return { startSample, endSample };
+        }
+
+        function animatePlayhead() {
+            if (!sourceNode) return;
+
+            const elapsed = audioCtx.currentTime - playbackStartTime;
+            const currentSample = playbackStartSample + elapsed * audioBuffer.sampleRate;
+
+            if (currentSample >= playbackEndSample) {
+                stopPlayback();
+                return;
+            }
+
+            // Calculate x position on canvas
+            const visibleSamples = audioBuffer.length / zoom;
+            const x = ((currentSample - panOffset) / visibleSamples) * canvas.width;
+
+            if (x >= 0 && x <= canvas.width) {
+                playhead.style.display = 'block';
+                playhead.style.left = x + 'px';
+            } else {
+                playhead.style.display = 'none';
+            }
+
+            animationId = requestAnimationFrame(animatePlayhead);
+        }
+
+        function stopPlayback() {
+            if (sourceNode) {
+                sourceNode.stop();
+                sourceNode = null;
+            }
+            if (animationId) {
+                cancelAnimationFrame(animationId);
+                animationId = null;
+            }
+            playhead.style.display = 'none';
+        }
+
+        document.getElementById('playView').addEventListener('click', () => {
+            if (!audioBuffer || !audioCtx) return;
+
+            // Stop any existing playback
+            stopPlayback();
+
+            const { startSample, endSample } = getVisibleRange();
+            const duration = endSample - startSample;
+
+            playbackStartSample = startSample;
+            playbackEndSample = endSample;
+
+            // Create a new buffer with just the visible portion
+            const newBuffer = audioCtx.createBuffer(
+                audioBuffer.numberOfChannels,
+                duration,
+                audioBuffer.sampleRate
+            );
+
+            for (let channel = 0; channel < audioBuffer.numberOfChannels; channel++) {
+                const sourceData = audioBuffer.getChannelData(channel);
+                const destData = newBuffer.getChannelData(channel);
+                for (let i = 0; i < duration; i++) {
+                    destData[i] = sourceData[startSample + i];
+                }
+            }
+
+            sourceNode = audioCtx.createBufferSource();
+            sourceNode.buffer = newBuffer;
+            sourceNode.connect(audioCtx.destination);
+
+            playbackStartTime = audioCtx.currentTime;
+            sourceNode.start();
+
+            sourceNode.onended = () => {
+                stopPlayback();
+            };
+
+            // Start animation
+            animatePlayhead();
+        });
+
+        document.getElementById('stopPlay').addEventListener('click', stopPlayback);
+    </script>
+</body>
+</html>
